@@ -19,7 +19,6 @@ import (
 // and placement, not the set of other consumers in a Router generation.
 type processPlan struct {
 	logical  string
-	pool     bool
 	replica  string
 	key      string
 	name     string
@@ -76,7 +75,7 @@ func planProcesses(deployments map[string]config.ModelDeployment, command []stri
 			if servedName == "" {
 				servedName = name
 			}
-			plan := &processPlan{logical: name, pool: len(deployment.Replicas) > 0, replica: id, name: name + "-" + id, endpoint: placement.Endpoint, members: map[string]string{memberName: servedName}}
+			plan := &processPlan{logical: name, replica: id, name: name + "-" + id, endpoint: placement.Endpoint, members: map[string]string{memberName: servedName}}
 			var connection interface{}
 			if placement.Endpoint != "" {
 				plan.connection = config.ModelDeployment{Auth: deployment.Auth, Headers: deployment.Headers, TLS: deployment.TLS, TimeoutMs: deployment.TimeoutMs}

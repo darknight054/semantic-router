@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -79,6 +80,7 @@ type replicaPool struct {
 	served         *servedModel
 	ejection       config.ReplicaEjection
 	mu             sync.Mutex
+	retired        bool
 	baseline       *ModelCard
 	precision      string
 	precisionEpoch uint64
@@ -178,8 +180,57 @@ func (p *replicaPool) readyWorkersLocked() ([]replicaWorker, map[string]string) 
 		p.client.scanning.Store(&scanning)
 	}
 	p.served.ready.Store(len(ready) > 0)
-	readyGauge.WithLabelValues(p.name).Set(boolGauge(len(ready) > 0))
+	p.recordReadyLocked(len(ready) > 0)
 	return ready, reasons
+}
+
+func (p *replicaPool) recordReadyLocked(ready bool) {
+	deploymentReadySeries.record(p, ready && !p.retired, p.name)
+}
+
+// publishReady records whether a worker can take a call. Unlike readyWorkers
+// it neither fixes the pool's baseline nor readmits an ejected worker.
+func (p *replicaPool) publishReady() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.recordReadyLocked(slices.ContainsFunc(p.workers, func(w replicaWorker) bool {
+		card, err := p.workerCard(w)
+		if err != nil || len(p.workers) > 1 && p.baseline != nil && !reflect.DeepEqual(comparableReplicaCard(*p.baseline), comparableReplicaCard(card)) {
+			return false
+		}
+		load := &w.member.served.load
+		load.mu.Lock()
+		defer load.mu.Unlock()
+		if wait := time.Until(load.backoff); wait > 0 {
+			time.AfterFunc(wait, p.publishReady)
+			return false
+		}
+		return true
+	}))
+}
+
+// attach has the pool's groups publish its readiness until retire.
+func (p *replicaPool) attach() {
+	for _, w := range p.workers {
+		g := w.member.group
+		g.mu.Lock()
+		g.pools[p] = struct{}{}
+		g.mu.Unlock()
+	}
+	p.publishReady()
+}
+
+func (p *replicaPool) retire() {
+	for _, w := range p.workers {
+		g := w.member.group
+		g.mu.Lock()
+		delete(g.pools, p)
+		g.mu.Unlock()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.retired = true
+	p.recordReadyLocked(false)
 }
 
 func (p *replicaPool) currentCard() (ModelCard, bool) {
@@ -471,7 +522,9 @@ func (l *Lease) assemblePools(declarations map[string]config.ModelDeployment) {
 				delete(l.members, internal)
 			}
 		}
-		l.members[name] = newReplicaPool(l.manager, name, declaration, workers).poolMember()
+		pool := newReplicaPool(l.manager, name, declaration, workers)
+		pool.attach()
+		l.members[name] = pool.poolMember()
 	}
 }
 

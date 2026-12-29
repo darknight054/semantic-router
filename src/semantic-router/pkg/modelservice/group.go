@@ -45,6 +45,7 @@ type group struct {
 	refs       int // guarded by Manager.mu
 
 	mu          sync.Mutex
+	pools       map[*replicaPool]struct{}
 	changed     chan struct{}
 	models      map[string]*servedModel
 	failure     error
@@ -73,7 +74,7 @@ type servedModel struct {
 }
 
 func newGroup(plan *processPlan, client *Client, managed bool) *group {
-	g := &group{plan: plan, client: client, managed: managed, done: make(chan struct{}), probe: make(chan struct{}, 1), changed: make(chan struct{}), models: make(map[string]*servedModel)}
+	g := &group{plan: plan, client: client, managed: managed, done: make(chan struct{}), probe: make(chan struct{}, 1), pools: make(map[*replicaPool]struct{}), changed: make(chan struct{}), models: make(map[string]*servedModel)}
 	for _, deployment := range plan.deployments() {
 		model := plan.members[deployment]
 		served := g.models[model]
@@ -126,6 +127,7 @@ func (g *group) stop() {
 	}
 	g.broadcastLocked()
 	g.mu.Unlock()
+	g.publishPools()
 	if g.modelsFile != "" {
 		_ = os.Remove(g.modelsFile)
 	}
@@ -137,6 +139,7 @@ func (g *group) stop() {
 func (g *group) watch(ctx context.Context) {
 	for {
 		g.refresh(ctx)
+		g.publishPools()
 		interval := readyPollInterval
 		if !g.everyReady() {
 			interval = startingPollInterval
@@ -147,6 +150,20 @@ func (g *group) watch(ctx context.Context) {
 		case <-time.After(interval):
 		case <-g.probe:
 		}
+	}
+}
+
+// publishPools updates the readiness of the pools this group serves. It takes
+// their locks, which come before g.mu.
+func (g *group) publishPools() {
+	g.mu.Lock()
+	pools := make([]*replicaPool, 0, len(g.pools))
+	for p := range g.pools {
+		pools = append(pools, p)
+	}
+	g.mu.Unlock()
+	for _, p := range pools {
+		p.publishReady()
 	}
 }
 
@@ -289,6 +306,7 @@ func (g *group) needsCards(health processHealth) bool {
 // processExited records a managed process exit; repeated quick exits before
 // any readiness, or a command that cannot run, fail the waiting preparations.
 func (g *group) processExited(err error, ran time.Duration) {
+	defer g.publishPools()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.processGeneration.Add(1)
@@ -401,29 +419,29 @@ func boolGauge(value bool) float64 {
 	return 0
 }
 
-type readySeries struct {
+type readySeries[T comparable] struct {
 	gauge *prometheus.GaugeVec
 	mu    sync.Mutex
-	ready map[string]map[*group]struct{}
+	ready map[string]map[T]struct{}
 }
 
 var (
-	replicaReadySeries    = readySeries{gauge: replicaReadyGauge, ready: make(map[string]map[*group]struct{})}
-	deploymentReadySeries = readySeries{gauge: readyGauge, ready: make(map[string]map[*group]struct{})}
+	replicaReadySeries    = readySeries[*group]{gauge: replicaReadyGauge, ready: make(map[string]map[*group]struct{})}
+	deploymentReadySeries = readySeries[*replicaPool]{gauge: readyGauge, ready: make(map[string]map[*replicaPool]struct{})}
 )
 
-// record clears a series only when no other group still reports it ready.
-func (s *readySeries) record(g *group, ready bool, labels ...string) {
+// record clears a series only when no other owner still reports it ready.
+func (s *readySeries[T]) record(owner T, ready bool, labels ...string) {
 	key := strings.Join(labels, "\x00")
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ready {
 		if s.ready[key] == nil {
-			s.ready[key] = make(map[*group]struct{})
+			s.ready[key] = make(map[T]struct{})
 		}
-		s.ready[key][g] = struct{}{}
+		s.ready[key][owner] = struct{}{}
 	} else {
-		delete(s.ready[key], g)
+		delete(s.ready[key], owner)
 		if len(s.ready[key]) > 0 {
 			return
 		}
@@ -434,8 +452,4 @@ func (s *readySeries) record(g *group, ready bool, labels ...string) {
 
 func (g *group) recordReady(deployment string, ready bool) {
 	replicaReadySeries.record(g, ready, deployment, g.plan.replica)
-	if g.plan.pool {
-		return
-	}
-	deploymentReadySeries.record(g, ready, deployment)
 }

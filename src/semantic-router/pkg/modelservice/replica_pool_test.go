@@ -162,7 +162,9 @@ func TestReplicaPoolRejectsArtifactAndCapabilityMismatch(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				pool.mu.Lock()
 				pool.baseline = &card
+				pool.mu.Unlock()
 			}
 		}
 		if _, err := lease.Decide(context.Background(), "primary", sampleRequest("x")); err != nil {

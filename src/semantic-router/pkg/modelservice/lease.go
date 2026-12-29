@@ -89,6 +89,11 @@ func (l *Lease) Close() error {
 		groups := l.groups
 		l.groups = nil
 		l.closed = true
+		for _, m := range l.members {
+			if m.pool != nil {
+				m.pool.retire()
+			}
+		}
 		l.mu.Unlock()
 		l.manager.release(groups)
 	})

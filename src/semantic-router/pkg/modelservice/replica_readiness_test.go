@@ -18,7 +18,7 @@ func failedReplicaLease(t *testing.T, count int, failure error) (*Lease, *replic
 	var workers []replicaWorker
 	for i := range count {
 		id := fmt.Sprintf("r-test-%d", i)
-		plan := &processPlan{logical: "primary", key: id, name: id, replica: id, pool: true, members: map[string]string{"primary": "primary"}}
+		plan := &processPlan{logical: "primary", key: id, name: id, replica: id, members: map[string]string{"primary": "primary"}}
 		g := newGroup(plan, nil, true)
 		g.refs, g.failure, g.cancel = 1, failure, func() {}
 		g.models["primary"].state = "restarting"
